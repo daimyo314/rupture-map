@@ -89,7 +89,7 @@ def radiation_status(read, ptr, world):
     except (OSError,RuntimeError,struct.error):return None
 
 def other_player_markers(read, ptr, world, pawn):
-    # Replicated map-marker positions may update intermittently.
+    # PlayerState IDs distinguish equal names; map marker IDs identify only markers.
     try:
         def u64(a): return struct.unpack('<Q',read(a,8))[0]
         def i32(a): return struct.unpack('<i',read(a,4))[0]
@@ -97,35 +97,47 @@ def other_player_markers(read, ptr, world, pawn):
             address=u64(a); size=i32(a+8)
             if not 1<=size<=128:return ''
             return read(address,size*2).decode('utf-16le').rstrip('\0')
-        state=ptr(world+0x1b0);helper=ptr(state+0x368)
-        local_state=ptr(pawn+0x6e0); local_name=string(local_state+0x348)
-        if not local_name:return None
-        array=u64(state+0x2c0); count=i32(state+0x2c8)
+        state=ptr(world+0x1b0);helper=ptr(state+0x368);local_state=ptr(pawn+0x6e0)
+        array=u64(state+0x2c0);count=i32(state+0x2c8)
         if not 0<=count<=32:return None
-        present=set()
-        for i in range(count):
-            ps=u64(array+i*8)
-            if not ps:continue
-            flags=read(ps+0x2b2,1)[0]
-            if not flags&0x20:present.add(string(ps+0x348))
-        records=u64(helper+0x7b8); count=i32(helper+0x7c0)
+        players=[]
+        for index in range(count):
+            ps=u64(array+index*8)
+            if not ps or read(ps+0x2b2,1)[0]&0x20:continue
+            name=string(ps+0x348);player_id=i32(ps+0x2ac)
+            if not name or player_id<0:continue
+            position=None
+            try:
+                character=u64(ps+0x328)
+                # Reject stale pointers and pawns that belong to another player.
+                if character and u64(character+0x6e0)==ps:
+                    root=u64(character+0x1b8);xyz=struct.unpack('<ddd',read(root+0x140,24))
+                    if all(math.isfinite(v) and abs(v)<1e7 for v in xyz):position=xyz
+            except (OSError,RuntimeError,struct.error):pass
+            players.append({'state':ps,'id':player_id,'name':name,'position':position})
+        if len({p['id'] for p in players})!=len(players):return None
+        markers=[];records=u64(helper+0x7b8);count=i32(helper+0x7c0)
         if not 0<=count<=32:return None
-        result=[]
-        for i in range(count):
-            item=records+i*0x40;name=string(item+0x10)
-            if not name or name not in present:continue
+        for index in range(count):
+            item=records+index*0x40;name=string(item+0x10)
+            if not name:continue
             x,y,r,g,b,a,yaw,flags=struct.unpack('<7fB',read(item+0x20,29))
             if not all(math.isfinite(v) for v in (x,y,r,g,b,a)) or abs(x)>1e7 or abs(y)>1e7:continue
-            color=[max(0,min(1,c)) for c in (r,g,b)]
-            result.append({'id':i32(item),'name':name,'x':x,'y':y,'yaw':yaw%360 if math.isfinite(yaw) and abs(yaw)<1e6 else None,'color':color,'flags':flags})
-        # Equal names cannot identify the local marker safely. Keep all ambiguous
-        # records rather than silently hiding another player.
-        local_matches=[v for v in result if v['name']==local_name]
-        if len(local_matches)==1:result.remove(local_matches[0])
-        elif len(local_matches)>1:
-            for v in local_matches:v['possibly_local']=True
-        ids=[v['id'] for v in result]
-        if len(ids)!=len(set(ids)):return None
+            markers.append({'name':name,'x':x,'y':y,'yaw':yaw%360 if math.isfinite(yaw) and abs(yaw)<1e6 else None,'color':[max(0,min(1,c)) for c in (r,g,b)],'flags':flags})
+        names={p['name']:sum(q['name']==p['name'] for q in players) for p in players}
+        result=[]
+        for p in players:
+            if p['state']==local_state:continue
+            # A name shared by multiple players cannot identify the marker's owner.
+            matches=[m for m in markers if m['name']==p['name']] if names[p['name']]==1 else []
+            marker=matches[0] if len(matches)==1 else None
+            item={'id':'player:'+str(p['id']),'name':p['name'],'x':None,'y':None,'yaw':None,'flags':0,'source':'unavailable'}
+            if p['position'] is not None:
+                item.update(x=p['position'][0],y=p['position'][1],source='character')
+                # A unique-name marker supplies heading; position comes from the live character.
+                if marker:item.update(yaw=marker['yaw'],color=marker['color'],flags=marker['flags'])
+            elif marker:item.update({**marker,'source':'map_marker'})
+            result.append(item)
         return result
     except (OSError,RuntimeError,struct.error,UnicodeError,ValueError):return None
 
